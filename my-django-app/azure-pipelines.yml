@@ -1,0 +1,61 @@
+# Python Django
+# Test a Django project on multiple versions of Python.
+# Add steps that analyze code, save build artifacts, deploy, and more:
+# https://docs.microsoft.com/azure/devops/pipelines/languages/python
+
+
+trigger:
+  branches:
+    include:
+      - DEV
+      - UAT
+      - PROD
+      - CUG
+
+pool:
+  vmImage: 'ubuntu-24.04'
+
+variables:
+  pythonVersion: '3.12'
+  artifactName: 'django-drop'
+
+stages:
+
+  - stage: Build
+    displayName: 'Build and Validate Django'
+
+    jobs:
+      - job: DjangoBuild
+        displayName: 'Django CI Build'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - task: UsePythonVersion@0
+            displayName: 'Use Python $(pythonVersion)'
+            inputs:
+              versionSpec: '$(pythonVersion)'
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+            displayName: 'Install prerequisites'
+
+# preparing the build artifacts
+          - script: |
+              python manage.py collectstatic --noinput
+            displayName: 'Collect static files'
+
+          - task: CopyFiles@2
+            inputs:
+              SourceFolder: '$(Build.SourcesDirectory)'
+              Contents: |
+                **/*
+              TargetFolder: '$(Build.ArtifactStagingDirectory)/$(artifactName)'
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)/$(artifactName)'
+              ArtifactName: '$(artifactName)'

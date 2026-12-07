@@ -1,0 +1,11 @@
+version: 0.2
+phases:
+  build:
+    commands:
+      - bash ci/build.sh
+artifacts:
+  files:
+    - image-uri.txt
+    - buildspec-deploy.yml
+    - ci/deploy.sh
+    - k8s/**/*

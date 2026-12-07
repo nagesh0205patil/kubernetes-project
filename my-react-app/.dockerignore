@@ -1,0 +1,15 @@
+.git
+node_modules
+.dist
+dist
+.env*
+.venv
+venv
+**/__pycache__
+*.sqlite3
+k8s
+aws
+ci
+azure-pipelines.yml
+scripts
+devops

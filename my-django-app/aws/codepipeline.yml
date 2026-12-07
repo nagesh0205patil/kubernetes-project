@@ -1,0 +1,101 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Capstone backend pipeline (existing scoped IAM roles, artifact bucket and network)
+Parameters:
+  Prefix: {Type: String, Default: capstone-backend}
+  RepositoryId: {Type: String, Description: GitHub owner/repository}
+  Branch: {Type: String, Default: main}
+  ConnectionArn: {Type: String}
+  ArtifactBucket: {Type: String}
+  PipelineRoleArn: {Type: String}
+  BuildRoleArn: {Type: String}
+  DeployRoleArn: {Type: String}
+  VpcId: {Type: AWS::EC2::VPC::Id}
+  DeploySubnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
+  DeploySecurityGroup: {Type: AWS::EC2::SecurityGroup::Id}
+  KubeconfigSecretArn: {Type: String}
+  KubectlVersion: {Type: String, AllowedPattern: 'v[0-9]+[.][0-9]+[.][0-9]+'}
+Resources:
+  Registry:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: !Ref Prefix
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: {ScanOnPush: true}
+      EncryptionConfiguration: {EncryptionType: AES256}
+  Build:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${Prefix}-build'
+      ServiceRole: !Ref BuildRoleArn
+      Artifacts: {Type: CODEPIPELINE}
+      Source: {Type: CODEPIPELINE, BuildSpec: buildspec.yml}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+        - {Name: ECR_REPOSITORY, Value: !Ref Registry}
+      TimeoutInMinutes: 30
+  Deploy:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${Prefix}-deploy'
+      ServiceRole: !Ref DeployRoleArn
+      Artifacts: {Type: CODEPIPELINE}
+      Source: {Type: CODEPIPELINE, BuildSpec: buildspec-deploy.yml}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: false
+        EnvironmentVariables:
+        - {Name: KUBECONFIG_SECRET_ARN, Value: !Ref KubeconfigSecretArn}
+        - {Name: KUBECTL_VERSION, Value: !Ref KubectlVersion}
+      VpcConfig:
+        VpcId: !Ref VpcId
+        Subnets: !Ref DeploySubnets
+        SecurityGroupIds: [!Ref DeploySecurityGroup]
+      TimeoutInMinutes: 30
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Ref Prefix
+      RoleArn: !Ref PipelineRoleArn
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      ArtifactStore: {Type: S3, Location: !Ref ArtifactBucket}
+      Stages:
+      - Name: Source
+        Actions:
+        - Name: Source
+          ActionTypeId: {Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: '1'}
+          Configuration:
+            ConnectionArn: !Ref ConnectionArn
+            FullRepositoryId: !Ref RepositoryId
+            BranchName: !Ref Branch
+            DetectChanges: 'true'
+          OutputArtifacts: [{Name: SourceOutput}]
+      - Name: Build
+        Actions:
+        - Name: BuildAndPush
+          ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+          Configuration: {ProjectName: !Ref Build}
+          InputArtifacts: [{Name: SourceOutput}]
+          OutputArtifacts: [{Name: BuildOutput}]
+      - Name: Approval
+        Actions:
+        - Name: ProductionApproval
+          ActionTypeId: {Category: Approval, Owner: AWS, Provider: Manual, Version: '1'}
+          Configuration: {CustomData: 'Review tests, ECR scan and production change before approving'}
+      - Name: Deploy
+        Actions:
+        - Name: KubernetesDeploy
+          ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+          Configuration: {ProjectName: !Ref Deploy}
+          InputArtifacts: [{Name: BuildOutput}]
+Outputs:
+  PipelineName: {Value: !Ref Pipeline}
+  RepositoryUri: {Value: !GetAtt Registry.RepositoryUri}

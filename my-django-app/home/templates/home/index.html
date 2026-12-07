@@ -1,0 +1,48 @@
+{% load static %}
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Cloudtronix Django App</title>
+    <link rel="stylesheet" href="{% static 'home/style.css' %}">
+</head>
+<body>
+    <nav class="navbar">
+        <a class="brand" href="/">Cloudtronix</a>
+        <div class="nav-links">
+            <a href="#features">Features</a>
+            <a href="#about">About</a>
+        </div>
+    </nav>
+
+    <main>
+        <section class="hero">
+            <p class="eyebrow">Python · Django · Azure DevOps</p>
+            <h1>Build something remarkable.</h1>
+            <p class="subtitle">Your Django frontend is ready. Start adding pages, models, and features for your next project.</p>
+            <a class="button" href="{% url 'home' %}">Explore the app</a>
+        </section>
+
+        <section class="features" id="features">
+            <article>
+                <h2>Fast setup</h2>
+                <p>A clean project structure with Django, templates, static assets, and SQLite.</p>
+            </article>
+            <article>
+                <h2>Modern UI</h2>
+                <p>A responsive, polished landing page that works on mobile and desktop.</p>
+            </article>
+            <article>
+                <h2>Easy to extend</h2>
+                <p>Add new apps and routes as your application grows.</p>
+            </article>
+        </section>
+
+        <section class="about" id="about">
+            <h2>Ready for development</h2>
+            <p>Edit this page in <code>home/templates/home/index.html</code> and style it in <code>home/static/home/style.css</code>.</p>
+        </section>
+    </main>
+</body>
+</html>

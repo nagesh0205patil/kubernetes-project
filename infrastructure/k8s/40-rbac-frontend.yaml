@@ -1,0 +1,32 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deploy-frontend
+  namespace: capstone-prod
+rules:
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [create]
+- apiGroups: [apps]
+  resources: [deployments]
+  resourceNames: [frontend]
+  verbs: [get, patch, update, watch, list]
+- apiGroups: [apps]
+  resources: [replicasets]
+  verbs: [get, list, watch]
+- apiGroups: ['']
+  resources: [pods, pods/log]
+  verbs: [get, list, watch]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: deploy-frontend
+  namespace: capstone-prod
+subjects:
+- {kind: User, name: capstone-frontend-ci, apiGroup: rbac.authorization.k8s.io}
+roleRef:
+  kind: Role
+  name: deploy-frontend
+  apiGroup: rbac.authorization.k8s.io

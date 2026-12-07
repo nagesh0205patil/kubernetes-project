@@ -1,0 +1,122 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: capstone-prod
+data:
+  init-app.sh: |
+    #!/bin/sh
+    set -eu
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" --set=app_password="$APP_DB_PASSWORD" <<'SQL'
+    CREATE ROLE dbadmin LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'app_password';
+    ALTER DATABASE app_db OWNER TO dbadmin;
+    SQL
+  pg_hba.conf: |
+    local all all trust
+    hostssl app_db dbadmin all scram-sha-256
+    host all all all reject
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgresql-headless
+  namespace: capstone-prod
+spec:
+  clusterIP: None
+  selector: {app: postgresql}
+  ports: [{name: postgres, port: 5432}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgresql
+  namespace: capstone-prod
+spec:
+  type: ClusterIP
+  selector: {app: postgresql}
+  ports: [{name: postgres, port: 5432, targetPort: 5432}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgresql
+  namespace: capstone-prod
+spec:
+  serviceName: postgresql-headless
+  replicas: 1
+  selector:
+    matchLabels: {app: postgresql}
+  template:
+    metadata:
+      labels: {app: postgresql}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {workload: database}
+      tolerations:
+      - {key: dedicated, operator: Equal, value: database, effect: NoSchedule}
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        fsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+      - name: copy-tls
+        image: postgres:17-bookworm
+        command: ["sh", "-ec", "cp /tls-src/tls.crt /tls-src/tls.key /tls/; chown 999:999 /tls/*; chmod 600 /tls/tls.key; chmod 644 /tls/tls.crt"]
+        securityContext:
+          runAsUser: 0
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL], add: [CHOWN, FOWNER, DAC_OVERRIDE]}
+        volumeMounts:
+        - {name: tls-src, mountPath: /tls-src, readOnly: true}
+        - {name: tls, mountPath: /tls}
+      containers:
+      - name: postgres
+        image: postgres:17-bookworm
+        args: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/tls/tls.crt", "-c", "ssl_key_file=/tls/tls.key", "-c", "hba_file=/etc/pg-config/pg_hba.conf", "-c", "password_encryption=scram-sha-256"]
+        ports: [{name: postgres, containerPort: 5432}]
+        env:
+        - {name: POSTGRES_USER, value: postgres}
+        - {name: POSTGRES_DB, value: app_db}
+        - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+        - name: POSTGRES_PASSWORD
+          valueFrom: {secretKeyRef: {name: postgres-bootstrap, key: password}}
+        - name: APP_DB_PASSWORD
+          valueFrom: {secretKeyRef: {name: django-secrets, key: DB_PASSWORD}}
+        securityContext:
+          runAsUser: 999
+          runAsGroup: 999
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+        resources:
+          requests: {cpu: 500m, memory: 512Mi}
+          limits: {cpu: '2', memory: 2Gi}
+        startupProbe:
+          exec: {command: [sh, -c, 'pg_isready -h 127.0.0.1 -U postgres -d app_db']}
+          periodSeconds: 5
+          failureThreshold: 60
+        readinessProbe:
+          exec: {command: [sh, -c, 'pg_isready -h 127.0.0.1 -U postgres -d app_db']}
+          periodSeconds: 5
+        livenessProbe:
+          exec: {command: [sh, -c, 'pg_isready -h 127.0.0.1 -U postgres -d app_db']}
+          periodSeconds: 15
+        volumeMounts:
+        - {name: data, mountPath: /var/lib/postgresql/data}
+        - {name: init, mountPath: /docker-entrypoint-initdb.d/init-app.sh, subPath: init-app.sh, readOnly: true}
+        - {name: init, mountPath: /etc/pg-config/pg_hba.conf, subPath: pg_hba.conf, readOnly: true}
+        - {name: tls, mountPath: /tls, readOnly: true}
+      volumes:
+      - name: init
+        configMap: {name: postgres-init, defaultMode: 0555}
+      - name: tls-src
+        secret: {secretName: postgres-tls, defaultMode: 0400}
+      - name: tls
+        emptyDir: {medium: Memory}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: capstone-gp3
+      resources:
+        requests: {storage: 50Gi}

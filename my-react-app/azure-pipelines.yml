@@ -1,0 +1,88 @@
+trigger:
+  branches:
+    include:
+      - DEV
+      - UAT
+      - PROD
+      - CUG
+
+pool:
+  vmImage: 'ubuntu-24.04'
+
+variables:
+  nodeVersion: '26.x'
+  artifactName: 'react-drop'
+  VITE_API_BASE_URL: 'http://127.0.0.1:8000'
+
+stages:
+
+  - stage: Build
+    displayName: 'Build and Validate React'
+
+    jobs:
+      - job: ReactBuild
+        displayName: 'React CI Build'
+
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+
+          - task: NodeTool@0
+            displayName: 'Install Node.js'
+            inputs:
+              versionSpec: '$(nodeVersion)'
+
+          - script: |
+              node --version
+              npm --version
+            displayName: 'Verify Node.js Installation and Version'
+
+          - script: |
+              npm ci --legacy-peer-deps
+            displayName: 'Install Dependencies'
+
+          - script: |
+              npm audit --audit-level=high
+            displayName: 'Dependency Security Scan'
+
+          - script: |
+              npm run lint
+            displayName: 'Code Quality Validation'
+
+          # - script: npm run test:ci
+          #   displayName: 'Execute Unit Tests'
+
+          - script: |
+              npm run build
+            displayName: 'Build React Application'
+            env:
+              VITE_API_BASE_URL: '$(VITE_API_BASE_URL)'
+
+          - bash: |
+              set -euo pipefail
+
+              test -s dist/index.html
+
+              mkdir -p "$(Build.ArtifactStagingDirectory)"
+
+              cp -a dist \
+                "$(Build.ArtifactStagingDirectory)/"
+
+              cp -a devops/scripts \
+                "$(Build.ArtifactStagingDirectory)/"
+
+              cd "$(Build.ArtifactStagingDirectory)"
+
+              find dist scripts -type f -print0 \
+                | sort -z \
+                | xargs -0 sha256sum > SHA256SUMS
+
+            displayName: 'Prepare Deployment Artifact'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Build Artifact'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: '$(artifactName)'
+              publishLocation: 'Container'
