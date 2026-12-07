@@ -23,7 +23,7 @@ spec:
     spec:
       automountServiceAccountToken: false
       nodeSelector:
-        workload: frontend
+        workload: application
       terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true

@@ -15,7 +15,7 @@ spec:
       automountServiceAccountToken: false
       restartPolicy: Never
       nodeSelector:
-        workload: backend
+        workload: application
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

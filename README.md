@@ -1,22 +1,20 @@
 # Cloudtronix — self-managed Kubernetes capstone
 
-This is a deployment starter, not a certified production environment. It assumes an existing kubeadm cluster on EC2, Linux/amd64, containerd, working DNS, a NetworkPolicy-capable CNI (e.g. Calico), and a separate control plane. Three dedicated workers are requested; none of the three tiers is node-failure tolerant. No AWS resources have been created.
+This is a deployment starter, not a certified production environment. It assumes an existing kubeadm cluster on EC2, Linux/amd64, containerd, working DNS, a NetworkPolicy-capable CNI (e.g. Calico), and a separate control plane. Two workers are configured: frontend and backend share worker 1, while PostgreSQL uses worker 2; none of the three tiers is node-failure tolerant. No AWS resources have been created.
 
 ## 1. Architecture and AWS network
 
 Example region: ap-south-1. Replace example domain `app.example.com` everywhere with your real DNS name. Use a VPC CIDR that does not overlap your network, Kubernetes Pod or Service CIDRs. Example Pod CIDR 192.168.0.0/16, Service CIDR 172.20.0.0/16 (must match existing cluster, do not change casually).
 
-| Subnet | AZ | CIDR | Use |
+| Node | Private IP | Subnet CIDR | Workload |
 |---|---|---|---|
-| public-a | a | 10.0.1.0/24 | ALB, NAT gateway |
-| public-b | b | 10.0.2.0/24 | ALB, NAT gateway |
-| app-a | a | 10.0.11.0/24 | frontend worker, private CodeBuild |
-| app-b | b | 10.0.12.0/24 | backend worker, private CodeBuild |
-| db-a | a | 10.0.21.0/24 | database worker and EBS |
-| db-b | b | 10.0.22.0/24 | future replica |
-| control-a | a | 10.0.31.0/24 | API server |
-| control-b | b | 10.0.32.0/24 | future control plane |
+| Control plane | 10.0.0.4 | 10.0.0.0/20 | Kubernetes API |
+| Worker 1 | 10.0.160.4 | 10.0.160.0/20 | Frontend, backend and migration Jobs |
+| Worker 2 | 10.0.128.4 | 10.0.128.0/20 | PostgreSQL and EBS |
 
+Each IP belongs to its subnet, and these subnet CIDRs do not overlap. Confirm the actual VPC CIDR(s) contain all three. Keep the existing non-overlapping Kubernetes Pod and Service CIDRs; these node subnet ranges do not replace them.
+
+Subnet IDs, availability zones, public ALB subnets and route tables have not been supplied. Use actual values. The old example public subnets 10.0.1.0/24 and 10.0.2.0/24 overlap your control-plane subnet and must not be created alongside it. The ALB needs separate non-overlapping public subnets in two availability zones. Private CI/CD runners need routing and security-group access to https://10.0.0.4:6443. Pipeline DeploySubnets parameters take subnet IDs, not CIDRs.
 Public route tables: 0.0.0.0/0 -> IGW. App/control private route tables: 0.0.0.0/0 -> same-AZ NAT gateway. DB route table: NAT for package/image pulls or controlled private endpoints; no IGW route. One NAT is a cost-saving lab compromise; two remove an AZ dependency. Enable DNS support and hostnames. Use S3 gateway and ECR API/DKR, Secrets Manager, STS and SSM interface endpoints where appropriate; NAT still needed for public base images, packages and kubectl downloads unless mirrored. No EC2 public IP. Admin access via SSM Session Manager. Enforce IMDSv2, EBS encryption, and restrict pod access to instance metadata. Use AWS Budget alerts before creating resources.
 
 Security groups (stateful; source SG preferred):
@@ -61,11 +59,10 @@ Verify flags and credential-provider version; restart kubelet one node at a time
 
 ## 3. Kubernetes bootstrap (administrator; from bundle root)
 
-Replace node names below with `kubectl get nodes` output. Verify label and taint effects on system add-ons before applying. Leave existing control plane tainted.
+Replace node names below using `kubectl get nodes -o wide`: k8s-app-01 must be 10.0.160.4 and k8s-database-01 must be 10.0.128.4. Verify worker 1 has capacity for both Deployments, rollout surge Pods and migration Jobs. For an existing PostgreSQL volume, verify worker 2 is in the volume availability zone before changing placement. Verify label and taint effects on system add-ons before applying. Leave existing control plane tainted.
 
 ```bash
-kubectl label node k8s-frontend-01 workload=frontend --overwrite
-kubectl label node k8s-backend-01 workload=backend --overwrite
+kubectl label node k8s-app-01 workload=application --overwrite
 kubectl label node k8s-database-01 workload=database --overwrite
 kubectl taint node k8s-database-01 dedicated=database:NoSchedule
 kubectl apply -f infrastructure/k8s/00-namespace.yaml
@@ -87,7 +84,7 @@ No plaintext credentials are packaged. The password from the request must be rot
 
 ## 4. AWS ALB (manual setup; no AWS Load Balancer Controller required)
 
-Create internet-facing ALB in two public subnets, associate ALB SG, select ACM certificate for your domain (DNS validation). HTTP 80 redirects to HTTPS 443. Configure host condition for the real domain, paths as below; default action fixed 404 to reject unknown Host. Target type instance, same VPC, HTTP. Register only frontend EC2 in frontend TG and only backend EC2 in backend TG. Both AZs must be enabled. `externalTrafficPolicy: Local` means only nodes with ready local endpoints should be registered.
+Create internet-facing ALB in two public subnets, associate ALB SG, select ACM certificate for your domain (DNS validation). HTTP 80 redirects to HTTPS 443. Configure host condition for the real domain, paths as below; default action fixed 404 to reject unknown Host. Target type instance, same VPC, HTTP. Register worker 1 (10.0.160.4) in both target groups, on ports 30080 and 30800 respectively. Set FRONTEND_INSTANCE and BACKEND_INSTANCE to the same worker 1 EC2 instance ID. Allow both NodePorts from the ALB SG on worker 1. Enable its AZ on the ALB; the ALB still requires two public-subnet AZs. `externalTrafficPolicy: Local` means only nodes with ready local endpoints should be registered.
 
 | Priority | Host/path | Action |
 |---|---|---|
@@ -118,13 +115,13 @@ Prerequisites: Create GitHub connection (AWS CodeConnections, status AVAILABLE),
 - Build: CloudWatch Logs create group/stream/put events, artifact S3 access, ECR GetAuthorizationToken (*) and repo-scoped upload/layer/push/describe permissions (`BatchCheckLayerAvailability`, `InitiateLayerUpload`, `UploadLayerPart`, `CompleteLayerUpload`, `PutImage`, `DescribeImages`, `BatchGetImage`, `GetDownloadUrlForLayer`). No cluster credentials.
 - Deploy: CloudWatch Logs, S3 GetObject and bucket metadata, `secretsmanager:GetSecretValue` only for its own kubeconfig ARN, KMS decrypt if CMK, CodeBuild VPC ENI permissions (Create/Delete/DescribeNetworkInterface, DescribeSubnets/SecurityGroups/Vpcs/DhcpOptions, CreateNetworkInterfacePermission constrained to CodeBuild and deploy subnet). No ECR push. AWS CloudFormation deployer separately needs iam:PassRole on these roles. See https://docs.aws.amazon.com/codebuild/latest/userguide/vpc-support.html for exact VPC policy. IAM policies and AWS VPC/ALB creation are manual prerequisites, not provisioned by pipeline template.
 
-Create two limited kubeconfigs (admin from control plane; use private API address covered by SAN):
+Create two limited kubeconfigs (admin from control plane). Verify the API certificate includes IP SAN 10.0.0.4 and deploy runners can reach TCP 6443; do not disable TLS verification. Regenerate and update existing CI kubeconfig secrets if their endpoint differs:
 ```bash
 umask 077
-bash infrastructure/scripts/create-ci-kubeconfig.sh frontend https://PRIVATE_API:6443 /etc/kubernetes/pki/ca.crt /tmp/frontend-kubeconfig
+bash infrastructure/scripts/create-ci-kubeconfig.sh frontend https://10.0.0.4:6443 /etc/kubernetes/pki/ca.crt /tmp/frontend-kubeconfig
 aws secretsmanager create-secret --name capstone/frontend/kubeconfig --secret-string file:///tmp/frontend-kubeconfig
 rm -f /tmp/frontend-kubeconfig
-bash infrastructure/scripts/create-ci-kubeconfig.sh backend https://PRIVATE_API:6443 /etc/kubernetes/pki/ca.crt /tmp/backend-kubeconfig
+bash infrastructure/scripts/create-ci-kubeconfig.sh backend https://10.0.0.4:6443 /etc/kubernetes/pki/ca.crt /tmp/backend-kubeconfig
 aws secretsmanager create-secret --name capstone/backend/kubeconfig --secret-string file:///tmp/backend-kubeconfig
 rm -f /tmp/backend-kubeconfig
 ```
