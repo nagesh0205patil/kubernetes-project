@@ -1,6 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Capstone frontend pipeline (existing scoped IAM roles, artifact bucket and network)
+Description: Capstone frontend pipeline (existing scoped IAM roles, artifact bucket, network and externally managed ECR repository)
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
 Parameters:
+  EcrRepositoryName: {Type: String, Default: dev/my-react-app, MinLength: 2, MaxLength: 256, AllowedPattern: '(?:[a-z0-9]+(?:[._-][a-z0-9]+)*/)*[a-z0-9]+(?:[._-][a-z0-9]+)*'}
+  EcrRegistryId: {Type: String, Default: '377521353317', AllowedPattern: '[0-9]{12}'}
+  EcrRegion: {Type: String, Default: us-east-1, AllowedPattern: '[a-z]{2}-[a-z]+-[0-9]+'}
   Prefix: {Type: String, Default: capstone-frontend}
   RepositoryId: {Type: String, Description: GitHub owner/repository}
   Branch: {Type: String, Default: main}
@@ -15,17 +21,14 @@ Parameters:
   KubeconfigSecretArn: {Type: String}
   KubectlVersion: {Type: String, AllowedPattern: 'v[0-9]+[.][0-9]+[.][0-9]+'}
 Resources:
-  Registry:
-    Type: AWS::ECR::Repository
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      RepositoryName: !Ref Prefix
-      ImageTagMutability: IMMUTABLE
-      ImageScanningConfiguration: {ScanOnPush: true}
-      EncryptionConfiguration: {EncryptionType: AES256}
   Build:
     Type: AWS::CodeBuild::Project
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Push images to an existing externally managed ECR repository.
+        must:
+        - Keep registry account and region explicit for login, push and digest lookup.
+        - Build role must have push permissions on the selected repository.
     Properties:
       Name: !Sub '${Prefix}-build'
       ServiceRole: !Ref BuildRoleArn
@@ -37,7 +40,9 @@ Resources:
         Image: aws/codebuild/standard:7.0
         PrivilegedMode: true
         EnvironmentVariables:
-        - {Name: ECR_REPOSITORY, Value: !Ref Registry}
+        - {Name: ECR_REPOSITORY, Value: !Ref EcrRepositoryName}
+        - {Name: ECR_REGISTRY_ID, Value: !Ref EcrRegistryId}
+        - {Name: ECR_REGION, Value: !Ref EcrRegion}
       TimeoutInMinutes: 30
   Deploy:
     Type: AWS::CodeBuild::Project
@@ -98,4 +103,4 @@ Resources:
           InputArtifacts: [{Name: BuildOutput}]
 Outputs:
   PipelineName: {Value: !Ref Pipeline}
-  RepositoryUri: {Value: !GetAtt Registry.RepositoryUri}
+  RepositoryUri: {Value: !Sub '${EcrRegistryId}.dkr.ecr.${EcrRegion}.amazonaws.com/${EcrRepositoryName}'}

@@ -9,8 +9,8 @@ Example region: ap-south-1. Replace example domain `app.example.com` everywhere 
 | Node | Private IP | Subnet CIDR | Workload |
 |---|---|---|---|
 | Control plane | 10.0.0.4 | 10.0.0.0/20 | Kubernetes API |
-| Worker 1 | 10.0.160.4 | 10.0.160.0/20 | Frontend, backend and migration Jobs |
-| Worker 2 | 10.0.128.4 | 10.0.128.0/20 | PostgreSQL and EBS |
+| k8s-worker-01 | 10.0.160.4 | 10.0.160.0/20 | Frontend, backend and migration Jobs |
+| k8s-worker-02 | 10.0.128.4 | 10.0.128.0/20 | PostgreSQL and EBS |
 
 Each IP belongs to its subnet, and these subnet CIDRs do not overlap. Confirm the actual VPC CIDR(s) contain all three. Keep the existing non-overlapping Kubernetes Pod and Service CIDRs; these node subnet ranges do not replace them.
 
@@ -58,13 +58,38 @@ providers:
 Verify flags and credential-provider version; restart kubelet one node at a time. Test pulling a private ECR image via a Pod. Do not use static ECR tokens (expire) as a long-term pull solution. Mirror PostgreSQL/base images to controlled registry in real production.
 
 ## 3. Kubernetes bootstrap (administrator; from bundle root)
+### When and where to run these commands
 
-Replace node names below using `kubectl get nodes -o wide`: k8s-app-01 must be 10.0.160.4 and k8s-database-01 must be 10.0.128.4. Verify worker 1 has capacity for both Deployments, rollout surge Pods and migration Jobs. For an existing PostgreSQL volume, verify worker 2 is in the volume availability zone before changing placement. Verify label and taint effects on system add-ons before applying. Leave existing control plane tainted.
+Run the bootstrap command block below **before starting either application pipeline**, from the **control-plane node (10.0.0.4)**. Run it from the repository root with an administrator kubeconfig and the required tools available. Do not execute it separately on worker 1 or worker 2: kubectl submits instructions to the cluster, and Kubernetes schedules Pods using the configured workload labels.
+
+Follow this initial deployment order:
+
+1. Confirm both workers are Ready, cluster networking works, the EBS CSI driver is healthy, and the ECR kubelet credential provider is configured on application workers (see section 2).
+2. Edit `my-django-app/k8s/configmap.yaml` with your actual application domain.
+3. Run the bootstrap block below from the control plane. It creates the namespace, storage configuration, secrets, PostgreSQL, network policies, pipeline RBAC and application Services/PDBs.
+4. Confirm PostgreSQL is ready and its PVC is `Bound` before proceeding.
+5. Create the frontend and backend CI kubeconfigs using `infrastructure/scripts/create-ci-kubeconfig.sh` and store them in Secrets Manager, following section 5. Complete the pipeline prerequisites there before starting a pipeline.
+6. Run the backend pipeline first: it runs database migrations and then deploys Django.
+7. Run the frontend pipeline to deploy React. Complete the ALB and DNS setup in section 4 for browser access.
+
+| Component | Execution location |
+|---|---|
+| Bootstrap commands and `bootstrap-secrets.sh` | Control plane, run by the administrator |
+| `create-ci-kubeconfig.sh` | Control plane, run by the administrator |
+| Pipeline build and deploy scripts | AWS CodeBuild |
+| Frontend, backend and migration Pods | `k8s-worker-01` (10.0.160.4) |
+| PostgreSQL Pod | `k8s-worker-02` (10.0.128.4) |
+
+Treat bootstrap as initial cluster setup, not a step in every pipeline run. Do not rerun `bootstrap-secrets.sh` for routine releases or password rotation; follow the coordinated rotation guidance below. Frontend/backend Pods will not appear until their pipelines deploy them, which is expected after bootstrap alone.
+
+### Bootstrap commands
+
+Keep the existing hostnames: `k8s-worker-01` (10.0.160.4) runs frontend, backend and migration Jobs; `k8s-worker-02` (10.0.128.4) runs PostgreSQL. Confirm these registered Kubernetes node names with `kubectl get nodes -o wide` before running the commands below. The manifests select `workload` labels, not hostnames; applying these labels connects the existing node names to their workloads without renaming either node. Verify worker 1 has capacity for both Deployments, rollout surge Pods and migration Jobs. For an existing PostgreSQL volume, verify worker 2 is in the volume availability zone before changing placement. Verify label and taint effects on system add-ons before applying. Leave existing control plane tainted.
 
 ```bash
-kubectl label node k8s-app-01 workload=application --overwrite
-kubectl label node k8s-database-01 workload=database --overwrite
-kubectl taint node k8s-database-01 dedicated=database:NoSchedule
+kubectl label node k8s-worker-01 workload=application --overwrite
+kubectl label node k8s-worker-02 workload=database --overwrite
+kubectl taint node k8s-worker-02 dedicated=database:NoSchedule --overwrite
 kubectl apply -f infrastructure/k8s/00-namespace.yaml
 kubectl apply -f infrastructure/k8s/10-storage.yaml
 bash infrastructure/scripts/bootstrap-secrets.sh
@@ -107,7 +132,7 @@ For ALB replacement or node scaling automate registration using Auto Scaling Gro
 
 ## 5. CI/CD — two independent pipelines
 
-Each repo includes `aws/codepipeline.yml` CloudFormation, not a CodePipeline-native YAML buildspec. It creates one ECR repo, a privileged build CodeBuild, a private nonprivileged deploy CodeBuild and a V2 QUEUED pipeline. Source -> build/test -> ECR immutable tag/digest -> manual approval -> deployment. Backend runs one migration Job before Deployment; it uses the exact same image digest. The two pipelines do not coordinate API compatibility; release backend first for this initial capstone and maintain backwards-compatible API/schema changes. Keep historical image digests for rollback; configure ECR lifecycle only after accounting for deployed and rollback versions. ECR scan-on-push is enabled, but scan review is manual, not an automated vulnerability gate. Add a pinned Trivy/Inspector gate later.
+Each repo includes `aws/codepipeline.yml` CloudFormation, not a CodePipeline-native YAML buildspec. It references your existing ECR repo and creates a privileged build CodeBuild, a private nonprivileged deploy CodeBuild and a V2 QUEUED pipeline. Source -> build/test -> ECR immutable tag/digest -> manual approval -> deployment. Backend runs one migration Job before Deployment; it uses the exact same image digest. The two pipelines do not coordinate API compatibility; release backend first for this initial capstone and maintain backwards-compatible API/schema changes. Keep historical image digests for rollback; configure ECR lifecycle only after accounting for deployed and rollback versions. Verify tag immutability and scanning on your externally managed ECR repositories; the pipeline templates do not configure those settings. Scan review is manual, not an automated vulnerability gate. Add a pinned Trivy/Inspector gate later.
 
 Prerequisites: Create GitHub connection (AWS CodeConnections, status AVAILABLE), S3 artifact bucket (block public access, encryption, versioning, TLS policy), three separate IAM roles per pipeline, private CodeBuild deployment subnets and SG. Role trust service: `codepipeline.amazonaws.com` or `codebuild.amazonaws.com` respectively. Scope permissions:
 
@@ -127,7 +152,7 @@ rm -f /tmp/backend-kubeconfig
 ```
 Rotate seven-day (requested duration, check actual expiry) client certificates using same helper and `put-secret-value`; prefer short-lived automated auth/broker in production. No cluster-admin kubeconfig. RBAC permits workload creation which can indirectly access namespace secrets via mounted volumes; namespace RBAC alone is not strong tenant isolation. Use dedicated namespaces/roles and admission policy to restrict permitted image repos, service accounts, secret mounts and node selectors before production. Remove Deployment create permission after initial deploy if desired; jobs need admission controls. For an untrusted repository, restrict pipeline and protected branches.
 
-Commit each app folder to its respective Git repo. Existing Azure files retained. Run separately for frontend and backend (set shell vars to actual values). The ECR repository name must be new (or import an existing repo into CloudFormation first).
+Commit each app folder to its respective Git repo. Existing Azure files retained. Run separately for frontend and backend (set shell vars to actual values). The existing ECR repositories are referenced by parameters; do not recreate or import them into these pipeline stacks. If updating an older deployed stack, its previous Registry resource has DeletionPolicy: Retain and will remain outside stack management; keep its images available for rollback.
 ```bash
 TIER=backend # repeat with frontend
 REPO_DIR=my-django-app # my-react-app for frontend
@@ -139,8 +164,26 @@ aws cloudformation deploy --template-file "$REPO_DIR/aws/codepipeline.yml" \
   VpcId="$VPC_ID" DeploySubnets="$PRIVATE_SUBNET_A,$PRIVATE_SUBNET_B" \
   DeploySecurityGroup="$DEPLOY_SG" KubeconfigSecretArn="$CI_KUBECONFIG_ARN" KubectlVersion="$KUBECTL_VERSION"
 ```
-Set kubectl version to a supported exact patch within one minor of API server. Verify region of connection, bucket, ECR, VPC and pipeline. Approve only after build, test, digest, scan review. Build uses public CodeBuild network; deploy runs in VPC with NAT/endpoint connectivity. No AWS resources are touched by this bundle until you execute commands.
+Set kubectl version to a supported exact patch within one minor of API server. Verify regional compatibility of connection, bucket, VPC and pipeline; ECR is explicitly configured in us-east-1. Approve only after build, test, digest, scan review. Build uses public CodeBuild network; deploy runs in VPC with NAT/endpoint connectivity. No AWS resources are touched by this bundle until you execute commands.
 
+
+### Existing project ECR repositories
+
+| Application | Image repository URI |
+|---|---|
+| Frontend | `377521353317.dkr.ecr.us-east-1.amazonaws.com/dev/my-react-app` |
+| Backend | `377521353317.dkr.ecr.us-east-1.amazonaws.com/dev/my-django-app` |
+
+Both pipeline templates default to these repository names, registry account `377521353317` and ECR region `us-east-1`. Build login, push and digest lookup use ECR_REGION independently of the pipeline region. Deploy scripts consume the resulting digest URI automatically; keep IMAGE_PLACEHOLDER in the Kubernetes manifests. The earlier ap-south-1 network example does not change the ECR region. Keep the pipeline, connection, artifact bucket and deploy VPC configuration consistent with their actual region.
+
+Scope each build role's repository permissions to its matching ARN: `arn:aws:ecr:us-east-1:377521353317:repository/dev/my-react-app` or `arn:aws:ecr:us-east-1:377521353317:repository/dev/my-django-app`. Worker pull permissions must cover both repositories. GetAuthorizationToken still uses Resource `*`. If build/worker identities belong to a different account, repository policies must also authorize them. Workers need network access to ECR in us-east-1 (local-region VPC endpoints alone do not provide that cross-region path).
+
+Read-only verification with authorized AWS credentials:
+
+```bash
+aws ecr describe-repositories --region us-east-1 --registry-id 377521353317 \
+  --repository-names dev/my-react-app dev/my-django-app
+```
 ## 6. Validation and release checks
 
 ```bash
